@@ -3,12 +3,11 @@ import {
   grayscaleToImageData,
   normalizedToImageData,
 } from '../engine/image-utils.ts';
-import { FFT2D, extractAmplitudePhase, fftShift } from '../engine/fft2d.ts';
 import type { AlgorithmResult } from '../types/messages.ts';
 
-export interface ResultsGrid {
+export interface GameView {
   element: HTMLElement;
-  setResults: (
+  start: (
     origA: Float64Array,
     origB: Float64Array,
     result: AlgorithmResult,
@@ -17,118 +16,122 @@ export interface ResultsGrid {
   clear: () => void;
 }
 
-function createCanvasCell(): {
-  cell: HTMLElement;
-  canvas: HTMLCanvasElement;
-} {
-  const canvas = el('canvas', { className: 'result-canvas' });
-  const cell = el('div', { className: 'result-cell' }, canvas);
-  return { cell, canvas };
-}
-
-function drawToCanvas(
-  canvas: HTMLCanvasElement,
-  imageData: ImageData,
-  size: number
-) {
+function drawGray(canvas: HTMLCanvasElement, data: Float64Array, size: number) {
   canvas.width = size;
   canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  ctx.putImageData(imageData, 0, 0);
+  canvas.getContext('2d')!.putImageData(grayscaleToImageData(data, size), 0, 0);
 }
 
-function logAmpFromGray(gray: Float64Array, size: number): Float64Array {
-  const fft = new FFT2D(size);
-  const spec = fft.forward(gray);
-  const amp = new Float64Array(size * size);
-  const phase = new Float64Array(size * size);
-  extractAmplitudePhase(spec, amp, phase);
-  const log = new Float64Array(size * size);
-  for (let i = 0; i < amp.length; i++) log[i] = Math.log1p(amp[i]);
-  return fftShift(log, size);
+function drawSpectrum(canvas: HTMLCanvasElement, data: Float64Array, size: number, cmap: 'viridis' | 'twilight') {
+  canvas.width = size;
+  canvas.height = size;
+  canvas.getContext('2d')!.putImageData(normalizedToImageData(data, size, cmap), 0, 0);
 }
 
-function phaseFromGray(gray: Float64Array, size: number): Float64Array {
-  const fft = new FFT2D(size);
-  const spec = fft.forward(gray);
-  const amp = new Float64Array(size * size);
-  const phase = new Float64Array(size * size);
-  extractAmplitudePhase(spec, amp, phase);
-  return fftShift(phase, size);
+function downloadCanvas(canvas: HTMLCanvasElement, filename: string) {
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
 }
 
-export function createResultsGrid(): ResultsGrid {
-  const element = el('div', { className: 'results-section hidden' });
-
-  const heading = el('h2', { className: 'results-heading' }, 'Results');
-  const subtext = el(
-    'p',
-    { className: 'results-subtext' },
-    'Both modified images share the same amplitude spectrum. The images remain recognizable because phase encodes structure.'
-  );
-
-  const grid = el('div', { className: 'results-grid' });
-
-  const rowLabels = ['Spatial', 'Amplitude', 'Phase'];
-  const colLabels = ['Original A', 'Modified A', 'Original B', 'Modified B'];
-
-  const cells: { canvas: HTMLCanvasElement }[][] = [];
-
-  const cornerCell = el('div', { className: 'result-cell label-cell' });
-  grid.appendChild(cornerCell);
-  for (const col of colLabels) {
-    grid.appendChild(
-      el('div', { className: 'result-cell col-header' }, col)
-    );
-  }
-
-  for (let r = 0; r < 3; r++) {
-    const rowCells: { canvas: HTMLCanvasElement }[] = [];
-    grid.appendChild(
-      el('div', { className: 'result-cell row-header' }, rowLabels[r])
-    );
-    for (let c = 0; c < 4; c++) {
-      const { cell, canvas } = createCanvasCell();
-      grid.appendChild(cell);
-      rowCells.push({ canvas });
-    }
-    cells.push(rowCells);
-  }
-
-  element.appendChild(heading);
-  element.appendChild(subtext);
-  element.appendChild(grid);
+export function createGameView(): GameView {
+  const element = el('div', { className: 'game hidden' });
 
   return {
     element,
-    setResults(origA, origB, result, size) {
-      drawToCanvas(cells[0][0].canvas, grayscaleToImageData(origA, size), size);
-      drawToCanvas(cells[0][1].canvas, grayscaleToImageData(result.modifiedA, size), size);
-      drawToCanvas(cells[0][2].canvas, grayscaleToImageData(origB, size), size);
-      drawToCanvas(cells[0][3].canvas, grayscaleToImageData(result.modifiedB, size), size);
-
-      drawToCanvas(cells[1][0].canvas, normalizedToImageData(logAmpFromGray(origA, size), size, 'viridis'), size);
-      drawToCanvas(cells[1][1].canvas, normalizedToImageData(result.amplitudeA, size, 'viridis'), size);
-      drawToCanvas(cells[1][2].canvas, normalizedToImageData(logAmpFromGray(origB, size), size, 'viridis'), size);
-      drawToCanvas(cells[1][3].canvas, normalizedToImageData(result.amplitudeB, size, 'viridis'), size);
-
-      drawToCanvas(cells[2][0].canvas, normalizedToImageData(phaseFromGray(origA, size), size, 'twilight'), size);
-      drawToCanvas(cells[2][1].canvas, normalizedToImageData(result.phaseA, size, 'twilight'), size);
-      drawToCanvas(cells[2][2].canvas, normalizedToImageData(phaseFromGray(origB, size), size, 'twilight'), size);
-      drawToCanvas(cells[2][3].canvas, normalizedToImageData(result.phaseB, size, 'twilight'), size);
-
+    start(_origA, _origB, result, size) {
+      element.innerHTML = '';
       element.classList.remove('hidden');
 
-      const allCells = element.querySelectorAll('.result-cell');
-      allCells.forEach((cell, i) => {
-        (cell as HTMLElement).style.animationDelay = `${i * 30}ms`;
-        cell.classList.add('fade-in');
-      });
+      const step1 = el('div', { className: 'step' });
+      const label1 = el('p', { className: 'step-label' }, 'Here are two images and two Fourier amplitude spectra.');
+      const pair1 = el('div', { className: 'image-pair' });
+      const canvasA = el('canvas', { className: 'game-canvas' });
+      const canvasB = el('canvas', { className: 'game-canvas' });
+      drawGray(canvasA, result.modifiedA, size);
+      drawGray(canvasB, result.modifiedB, size);
+
+      const cardA = el('div', { className: 'image-card' }, canvasA, el('span', { className: 'image-tag' }, 'Image A'));
+      const cardB = el('div', { className: 'image-card' }, canvasB, el('span', { className: 'image-tag' }, 'Image B'));
+      pair1.append(cardA, cardB);
+      step1.append(label1, pair1);
+
+      const step2 = el('div', { className: 'step' });
+      const question = el('p', { className: 'step-label question' }, 'Which amplitude spectrum belongs to Image A?');
+      const pair2 = el('div', { className: 'image-pair' });
+      const specCanvas1 = el('canvas', { className: 'game-canvas spec-choice' });
+      const specCanvas2 = el('canvas', { className: 'game-canvas spec-choice' });
+      drawSpectrum(specCanvas1, result.amplitudeA, size, 'viridis');
+      drawSpectrum(specCanvas2, result.amplitudeB, size, 'viridis');
+
+      const choice1 = el('div', { className: 'image-card choice' }, specCanvas1, el('span', { className: 'image-tag' }, 'Spectrum 1'));
+      const choice2 = el('div', { className: 'image-card choice' }, specCanvas2, el('span', { className: 'image-tag' }, 'Spectrum 2'));
+      pair2.append(choice1, choice2);
+      step2.append(question, pair2);
+
+      // Step 3: Reveal (hidden until click)
+      const reveal = el('div', { className: 'reveal hidden' });
+      const revealText = el('p', { className: 'reveal-text' }, "Trick question. Both spectra are identical.");
+      const revealSub = el('p', { className: 'reveal-sub' }, 'These images were modified to share the exact same amplitude spectrum. What makes them look different is their phase:');
+
+      const phasePair = el('div', { className: 'image-pair' });
+      const phaseA = el('canvas', { className: 'game-canvas' });
+      const phaseB = el('canvas', { className: 'game-canvas' });
+      drawSpectrum(phaseA, result.phaseA, size, 'twilight');
+      drawSpectrum(phaseB, result.phaseB, size, 'twilight');
+
+      const phaseCardA = el('div', { className: 'image-card' }, phaseA, el('span', { className: 'image-tag' }, 'Phase A'));
+      const phaseCardB = el('div', { className: 'image-card' }, phaseB, el('span', { className: 'image-tag' }, 'Phase B'));
+      phasePair.append(phaseCardA, phaseCardB);
+
+      const takeaway = el('p', { className: 'reveal-takeaway' },
+        'Phase encodes where edges and features are located. Amplitude only controls the overall texture and contrast. Structure lives in the phase.');
+
+      const downloads = el('div', { className: 'download-bar' });
+      const dlIcon = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 2v9m0 0l-3-3m3 3l3-3M3 13h10"/></svg>`;
+
+      function dlBtn(label: string, cvs: HTMLCanvasElement, fname: string) {
+        const btn = el('button', { className: 'download-btn' });
+        btn.innerHTML = dlIcon;
+        btn.appendChild(document.createTextNode(label));
+        btn.addEventListener('click', () => downloadCanvas(cvs, fname));
+        return btn;
+      }
+
+      downloads.append(
+        dlBtn('Modified A', canvasA, 'modified-a.png'),
+        dlBtn('Modified B', canvasB, 'modified-b.png'),
+        dlBtn('Amplitude', specCanvas1, 'shared-amplitude.png'),
+        dlBtn('Phase A', phaseA, 'phase-a.png'),
+        dlBtn('Phase B', phaseB, 'phase-b.png'),
+      );
+
+      reveal.append(revealText, revealSub, phasePair, takeaway, downloads);
+
+      function doReveal() {
+        choice1.classList.add('revealed');
+        choice2.classList.add('revealed');
+        choice1.classList.remove('choice');
+        choice2.classList.remove('choice');
+        question.textContent = "They're identical.";
+        question.classList.add('answered');
+        reveal.classList.remove('hidden');
+        reveal.classList.add('fade-in');
+      }
+
+      choice1.addEventListener('click', doReveal);
+      choice2.addEventListener('click', doReveal);
+
+      element.append(step1, step2, reveal);
     },
     clear() {
       element.classList.add('hidden');
-      const allCells = element.querySelectorAll('.result-cell');
-      allCells.forEach((cell) => cell.classList.remove('fade-in'));
+      element.innerHTML = '';
     },
   };
 }

@@ -2,103 +2,68 @@ import './style.css';
 import { el } from './utils/dom.ts';
 import { createDropzone } from './components/dropzone.ts';
 import { createProgress } from './components/progress.ts';
-import { createResultsGrid } from './components/results-grid.ts';
+import { createGameView } from './components/results-grid.ts';
 import { loadImageAsGrayscale } from './engine/image-utils.ts';
 import type { WorkerRequest, WorkerResponse } from './types/messages.ts';
+
+const ITERATIONS = 200;
 
 const app = document.getElementById('app')!;
 
 const header = el('header', { className: 'app-header' });
-const title = el('h1', { className: 'app-title' }, 'Fourier Phase');
-const subtitle = el(
-  'p',
-  { className: 'app-subtitle' },
-  'Demonstrating that phase, not amplitude, carries structural information in images'
+header.append(
+  el('h1', { className: 'app-title' }, 'Fourier Phase'),
+  el('p', { className: 'app-subtitle' }, 'Drop two images to find out what really makes them look different.')
 );
-header.append(title, subtitle);
 
 const dropzoneRow = el('div', { className: 'dropzone-row' });
-
 let fileA: File | null = null;
 let fileB: File | null = null;
+let running = false;
 
-const dzA = createDropzone('Image A', (f) => {
-  fileA = f;
-  updateRunButton();
-});
-const dzB = createDropzone('Image B', (f) => {
-  fileB = f;
-  updateRunButton();
-});
+const dzA = createDropzone('Image A', (f) => { fileA = f; tryRun(); });
+const dzB = createDropzone('Image B', (f) => { fileB = f; tryRun(); });
 dropzoneRow.append(dzA.element, dzB.element);
 
-const controls = el('div', { className: 'controls' });
-
-const sizeSelect = el('select', { className: 'control-select' });
-for (const s of [128, 256, 512]) {
-  const opt = el('option', { value: String(s) }, `${s} x ${s}`);
-  if (s === 256) opt.selected = true;
-  sizeSelect.appendChild(opt);
-}
-const sizeGroup = el(
-  'div',
-  { className: 'control-group' },
-  el('label', { className: 'control-label' }, 'Resolution'),
-  sizeSelect
-);
-
-const iterInput = el('input', {
-  type: 'number',
-  className: 'control-input',
-  value: '200',
-});
-iterInput.min = '10';
-iterInput.max = '1000';
-iterInput.step = '10';
-const iterGroup = el(
-  'div',
-  { className: 'control-group' },
-  el('label', { className: 'control-label' }, 'Iterations'),
-  iterInput
-);
-
-const runBtn = el('button', { className: 'run-btn', disabled: 'true' }, 'Run');
-const resetBtn = el('button', { className: 'reset-btn hidden' }, 'Reset');
-
-controls.append(sizeGroup, iterGroup, runBtn, resetBtn);
+const resetBtn = el('button', { className: 'reset-btn hidden' }, 'Try again');
+const actionBar = el('div', { className: 'action-bar' }, resetBtn);
 
 const progress = createProgress();
-const results = createResultsGrid();
+const game = createGameView();
 
-app.append(
-  header,
-  el('main', { className: 'app-main' }, dropzoneRow, controls, progress.element, results.element)
-);
+app.append(header, dropzoneRow, actionBar, progress.element, game.element);
 
-function updateRunButton() {
-  if (fileA && fileB) {
-    runBtn.removeAttribute('disabled');
-  } else {
-    runBtn.setAttribute('disabled', 'true');
-  }
+function nearestPow2(v: number): number {
+  let p = 1;
+  while (p * 2 <= v) p *= 2;
+  return Math.min(p, 512);
 }
 
 let origA: Float64Array | null = null;
 let origB: Float64Array | null = null;
 
-runBtn.addEventListener('click', async () => {
-  if (!fileA || !fileB) return;
+async function tryRun() {
+  if (!fileA || !fileB || running) return;
+  running = true;
 
-  const size = parseInt(sizeSelect.value);
-  const iterations = parseInt(iterInput.value) || 200;
-
-  runBtn.setAttribute('disabled', 'true');
-  runBtn.textContent = 'Processing...';
   progress.reset();
   progress.show();
-  results.clear();
+  game.clear();
 
   try {
+    const imgA = new Image();
+    const imgB = new Image();
+    const [urlA, urlB] = [URL.createObjectURL(fileA), URL.createObjectURL(fileB)];
+
+    await Promise.all([
+      new Promise<void>((res, rej) => { imgA.onload = () => res(); imgA.onerror = rej; imgA.src = urlA; }),
+      new Promise<void>((res, rej) => { imgB.onload = () => res(); imgB.onerror = rej; imgB.src = urlB; }),
+    ]);
+
+    const size = nearestPow2(Math.min(imgA.naturalWidth, imgA.naturalHeight, imgB.naturalWidth, imgB.naturalHeight));
+    URL.revokeObjectURL(urlA);
+    URL.revokeObjectURL(urlB);
+
     [origA, origB] = await Promise.all([
       loadImageAsGrayscale(fileA, size),
       loadImageAsGrayscale(fileB, size),
@@ -109,64 +74,52 @@ runBtn.addEventListener('click', async () => {
       { type: 'module' }
     );
 
-    const imageACopy = new Float64Array(origA);
-    const imageBCopy = new Float64Array(origB);
+    const copyA = new Float64Array(origA);
+    const copyB = new Float64Array(origB);
 
-    const msg: WorkerRequest = {
-      type: 'run',
-      imageA: imageACopy,
-      imageB: imageBCopy,
-      size,
-      iterations,
-    };
-
-    worker.postMessage(msg, [
-      imageACopy.buffer,
-      imageBCopy.buffer,
-    ] as Transferable[]);
+    worker.postMessage(
+      { type: 'run', imageA: copyA, imageB: copyB, size, iterations: ITERATIONS } satisfies WorkerRequest,
+      [copyA.buffer, copyB.buffer] as Transferable[]
+    );
 
     worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
       switch (e.data.type) {
         case 'progress':
           progress.update(e.data.iteration, e.data.total);
           break;
-
         case 'complete':
-          progress.update(iterations, iterations);
-          results.setResults(origA!, origB!, e.data.result, size);
-          runBtn.textContent = 'Run';
+          progress.update(ITERATIONS, ITERATIONS);
+          setTimeout(() => progress.hide(), 400);
+          game.start(origA!, origB!, e.data.result, size);
           resetBtn.classList.remove('hidden');
+          running = false;
           worker.terminate();
           break;
-
         case 'error':
-          runBtn.textContent = 'Run';
-          runBtn.removeAttribute('disabled');
           progress.hide();
+          running = false;
           console.error(e.data.message);
           worker.terminate();
           break;
       }
     };
   } catch (err) {
-    runBtn.textContent = 'Run';
-    runBtn.removeAttribute('disabled');
     progress.hide();
+    running = false;
     console.error(err);
   }
-});
+}
 
 resetBtn.addEventListener('click', () => {
   fileA = null;
   fileB = null;
   origA = null;
   origB = null;
+  running = false;
   dzA.reset();
   dzB.reset();
   progress.hide();
   progress.reset();
-  results.clear();
-  runBtn.textContent = 'Run';
-  runBtn.setAttribute('disabled', 'true');
+  game.clear();
   resetBtn.classList.add('hidden');
 });
