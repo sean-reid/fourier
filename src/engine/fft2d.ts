@@ -53,7 +53,6 @@ export class FFT2D {
     const n = this.n;
     const intermediate = new Float64Array(n * n * 2);
     const result = new Float64Array(n * n);
-    const scale = 1 / (n * n);
 
     for (let row = 0; row < n; row++) {
       for (let j = 0; j < n; j++) {
@@ -74,7 +73,7 @@ export class FFT2D {
       }
       this.fft.inverseTransform(this.colOut, this.colIn);
       for (let i = 0; i < n; i++) {
-        result[i * n + col] = this.colOut[i * 2] * scale;
+        result[i * n + col] = this.colOut[i * 2];
       }
     }
 
